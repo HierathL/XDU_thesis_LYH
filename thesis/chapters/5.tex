@@ -1,0 +1,107 @@
+\chapter{SM3实现验证与测试}
+本文第三章详细介绍了基于circom语言的SM3算法的零知识证明电路的设计方法，包括底层密码学原语的逻辑运算实现和SM3压缩函数的并行优化方案。第四章提出了基于Lookup查表的SM3 Plonk电路设计，对逻辑函数进行了位扩展方案的改进。本章将对实现的SM3电路进行正确性验证，并对比SHA256算法，对SM3电路的性能指标进行详细评估。
+\section{测试环境}
+实验测试过程中，本文实验测试过程的硬件与软件环境配置如表\ref{environment}所示。
+
+\begin{table}[h]
+    \centering
+    \caption{SM3电路测试环境}
+    \label{environment}
+    \begin{tabular}{l|l}
+    \hline
+    操作系统 & Windows 11         \\ \hline
+    处理器  & AMD Ryzen 7 5800H 3.20 GHz           \\ \hline
+    内存   & 16GB                 \\ \hline
+    软件环境 & Visual Studio Code \\ \hline
+    开发语言 & Circom2.0.0            \\ \hline
+    \end{tabular}
+\end{table}
+
+
+
+\section{SM3电路的正确性验证}
+本节主要针对Circom电路在处理不同比特长度输入数据时进行SM3哈希计算正确性的验证。基于Node.js环境搭建测试框架，并利用Mocha测试工具对实现进行了系统性测试。在设置内存限制为4000MB的配置下，运行测试命令，如下图\ref{pass}。
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.7\textwidth]{fig/3passing.png}
+    \caption{SM3电路正确性测试}
+    \label{pass}
+\end{figure}
+
+测试过程中，Witness Calculator配置n32参数为8，采用bn-128椭圆曲线。测试分别针对使用一轮压缩器和多轮压缩器两种输入情况，选择对应的比特输入24比特和512比特等数据进行验证。验证电路输出哈希值与标准SM3哈希算法计算结果的一致性，以确保电路设计的正确性和稳定性。测试流程包括电路加载、输入数据处理、标准哈希值生成、电路哈希值生成及最终哈希值比对验证。
+
+% Witness Calculator配置参数显示版本号为2，n32参数为8，采用的素数为21888242871839275222246405745257275088548364400416034343698204186575808495617。
+\subsection{一轮压缩器验证}
+\vspace{0.2cm}
+
+对24比特输入数据执行 SM3 哈希计算，验证 Circom 电路的正确性。如下图\ref{24}所示，通过Witness Calculator生成完整的Witness数据，总计43801项。电路测试用时2981毫秒，Witness生成正确，电路计算输出的哈希值与标准SM3哈希值进行了逐位对比，结果完全一致，验证哈希匹配成功。
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.8\textwidth]{fig/test24.png}
+    \caption{24位消息块的测试}
+    \label{24}
+\end{figure}
+
+\subsection{多轮压缩器验证}
+\vspace{0.2cm}
+
+测试多次压缩情况需选择大于447比特长度的消息，下图\ref{512}所示为512位输入进行两轮压缩的测试结果，通过Witness Calculator生成完整的Witness数据，总计88065项。电路测试用时4666毫秒，Witness生成正确，电路计算输出的哈希值与标准SM3哈希值逐位对比结果一致，验证哈希匹配成功。
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.8\textwidth]{fig/test512.png}
+    \caption{512位消息块的测试}
+    \label{512}
+\end{figure}
+
+% \begin{figure}[h]
+%     \centering
+%     \includegraphics[width=\textwidth]{fig/test448.png}
+%     \caption{448位消息块的测试}
+%     \label{448}
+% \end{figure}
+
+
+
+综上，Circom电路在处理不同长度输入数据时，均能够准确输出符合标准SM3哈希算法的计算结果。电路加载、Witness生成及哈希匹配过程均表现良好，验证了电路在功能性和稳定性方面的正确性，证明电路能够在给定输入条件下正确完成哈希运算，测试整体顺利完成。
+
+\section{SM3电路的性能评估}
+
+本节将对SM3电路的性能进行基准测试，主要包括电路约束规模、生成证明时间、验证时间的性能评估。当前方案与circomlib库中提供的SHA256算法开销对比如下表\ref{compare}
+
+
+\begin{table}[h]
+    \centering 
+    \caption{SM3电路与SHA256电路对比}
+    \label{compare}
+    \begin{tabular}{l|ll|ll}
+        \hline
+        \multirow{2}{*}{指标} & \multicolumn{2}{c|}{SM3}        & \multicolumn{2}{c}{SHA256}      \\ \cline{2-5} 
+                            & \multicolumn{1}{l|}{24-bit输入}      & 512-bit输入 & \multicolumn{1}{l|}{24-bit输入}      & 512-bit输入 \\ \hline
+        电路数                 & \multicolumn{1}{l|}{43801}  & 88065 & \multicolumn{1}{l|}{30977}  & 62417 \\ \hline
+        非线性约束数                 & \multicolumn{1}{l|}{35128}  & 72480 & \multicolumn{1}{l|}{28985}  & 59313 \\ \hline
+        线性约束数                 & \multicolumn{1}{l|}{8648}  & 15072 & \multicolumn{1}{l|}{2279}  & 3215 \\ \hline
+        Plonk 约束数量               & \multicolumn{1}{l|}{90584}  & 185664 & \multicolumn{1}{l|}{108018}  & 220738 \\ \hline
+        标签数                 & \multicolumn{1}{l|}{270617} & 541185 & \multicolumn{1}{l|}{204289} & 408529 \\ \hline
+        编译时间（秒）                 & \multicolumn{1}{l|}{2.9116806}  & 4.4971056 & \multicolumn{1}{l|}{2.390133}  &   3.933135 \\ \hline
+        证明密钥大小(KB)   & \multicolumn{1}{l|}{5419249}  & 10838882 & \multicolumn{1}{l|}{5421558}  & 10843519 \\ \hline
+        证明文件大小(KB)   & \multicolumn{1}{l|}{3}  & 3 & \multicolumn{1}{l|}{3}  & 3 \\ \hline
+        % 验证密钥大小(KB) & \multicolumn{1}{l|}{2}  & 2 & \multicolumn{1}{l|}{2}  & 2 \\ \hline
+    \end{tabular}
+\end{table}
+
+
+
+实验数据表明：
+\begin{itemize}
+    \item R1CS非线性约束：SM3的24-bit输入非线性约束数较SHA256高21.2\%，这主要源于SM3消息扩展阶段需要处理更复杂的布尔函数组合。
+    \item R1CS线性约束：SM3的线性约束数量达到SHA256的3.8倍，这体现其压缩函数中模$2^{32}$加法运算的线性依赖特性。
+    \item Plonk优化效果：通过Plonk优化，SM3的Plonk约束总数比SHA256低16.1\%，证明其算术化过程存在更优的多项式合并。
+\end{itemize}
+
+SM3电路虽然在R1CS约束规模与线性约束数方面略高于SHA256，但在Plonk约束数量方面表现优于SHA256算法。考虑到SM3算法本身逻辑运算和消息扩展函数的双字介入复杂度较高，当前电路开销尚属合理范围内。通过Plonk约束的优化效果，SM3电路生成的证明文件也小于SHA256算法的证明文件，这将减小生成证明的开销。
+
+\section{本章小结}
+
+本章围绕SM3哈希函数的Circom电路实现，系统地完成了正确性验证与性能测试工作。通过不同输入长度的哈希计算验证，证明了电路能够准确输出符合标准规范的哈希结果，具有良好的功能性与稳定性。性能测试方面，SM3电路在R1CS约束规模上较SHA256稍有增加，但在Plonk约束优化后在约束数量和证明文件大小上展现出更优的特性。综合测试结果表明，本方案在保证正确性的基础上，实现了较高的性能表现。

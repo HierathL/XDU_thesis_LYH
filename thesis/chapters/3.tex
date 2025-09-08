@@ -1,0 +1,284 @@
+
+\chapter{SM3算法的零知识证明系统设计方案}
+本章将介绍基于国密SM3算法的零知识证明电路设计思路及电路的证明与验证流程。通过将SM3 算法结构和逻辑功能逐层拆解为电路模块，实现完整的算术电路约束。本章第二部分将通过 snarkjs 工具链完成电路的编译、证据计算、证明生成与验证过程，实现对 SM3零知识证明电路完备性和可靠性的证明。
+
+
+\section{SM3电路设计}
+通过Circom编写SM3的零知识证明电路，表达密码学约束逻辑，并生成相关的证明生成器和验证器。 使用Circom 库设计算术电路，为 SM3 的每一步运算设计相应的约束条件，确保电路的正确性和安全性。
+
+公共输入是验证者已知的数据，在SM3验证电路中，公共输入为消息的SM3哈希值。证明者持有的不向验证者透露的数据则作为私有输入传入电路，包括中间电路生成的中间值也是不能被公开的证据，在SM3中，原始消息，即哈希值的原像是私有输入。电路通过加法门或乘法门来组合计算逻辑，计算过程被转化为一组约束条件。在SM3证明电路中，要将SM3算法的计算过程转化为算术电路，再转化为R1CS约束。证明者需要展示他们满足所有算法的约束条件，而验证者通过这些约束来确认SM3计算的合法性。
+
+SM3的零知识证明电路的设计如图\ref{designcir}所示，通过层次化设计将电路的分解为多个层次，每一层负责特定功能，并通过实例化下层组件来实现更复杂的功能约束，最后设计顶层的模板以原始消息作为输入，满足输出正确SM3哈希值的约束。
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{fig/design.png}
+    \caption{SM3算法电路设计}
+    \label{designcir}
+\end{figure}
+
+\subsection{底层SM3电路设计}
+\vspace{0.2cm}
+
+底层的电路约束实现了SM3算法的具体计算逻辑，包括模加运算、异或运算以及移位运算，作为基本构建块负责实现具体的数学运算和逻辑操作。下表\ref{lower}为实现底层电路需要的模板。
+
+\begin{table}[h]
+    \centering 
+    \caption{底层SM3电路主要模板}
+    \label{lower}
+    % \begin{tabular}{|c|c|c|c|c|c|}
+    \begin{tblr}
+    {
+        colspec    ={Q[c,m] Q[c,m] Q[c,m] Q[c,m] Q[c,m] Q[c,m]},% {X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]},
+        hline{1,Z} = {wd=.08em},
+        hline{2}   = {wd=.05em},
+        % row{1}     = {font=\bfseries},
+    }
+    
+    电路功能 & 电路名称 & 电路模板\\
+    初始$IV$和常量$T$生成 & constants.circom & template H(x),K(x)  \\
+    模加运算 & binsum.circom & function nbits(a),template BinSum(n, ops)  \\
+    异或运算 & xor.circom &  template Xor3(n),Xor2(n) \\
+    旋转移位 & rotate.circom &  template RotL(n, r) \\
+    % \end{tabular}
+\end{tblr}
+\end{table}
+
+
+
+
+
+
+\textbf{模加运算}
+
+实现固定位宽的二进制数的加法运算组件需接收ops个n位操作数，在计算进位数后，使用逐位求和进行加法运算。定义输入各比特位的加权求和等于输出比特位的加权求和的约束如下：
+\[
+\sum_{i=0}^{\text{ops}-1} \sum_{j=0}^{n-1} \text{in}[i][j] \cdot 2^j 
+= 
+\sum_{k=0}^{n+e-1} \text{out}[k] \cdot 2^k
+\]
+同时，为了保证输出数组中的所有元素均为合法的二进制值，对每个输出位添加以下二次约束：
+ \[
+\forall \, k \in [0, n+e-1], \quad \text{out}[k] \cdot (\text{out}[k] - 1) === 0
+\]
+
+由于输入信号以按位数组的形式表示，在小端存储的输出比特数组中，截取前32位就可以得到模$2^{32}$的加法结果。
+
+\textbf{异或运算}
+
+
+对于固定位宽的2个二进制数的异或运算，对应的算术表达为$a \oplus b = a+b -2ab$，因此定义约束为:
+$$\forall \, k \in [0, 31],\quad out[k] <== a[k] + b[k] -2*a[k]*b[k]$$
+
+对于固定位宽的3个二进制数的异或运算，对应的算术表达为$a \oplus b \oplus c = a+b+c -2ab-2ac-2bc+4abc$，定义约束为:
+\[
+\begin{aligned} 
+    \forall \, k \in [0, 31], out[k] <== \ &a[k]+b[k]+c[k]\\ 
+    &-2a[k]*b[k]-2a[k]*c[k]-2b[k]*c[k]\\
+    &+4a[k]*b[k]*c[k]
+\end{aligned}
+\]
+
+本章介绍的电路设计均省略了对表达式次数的限制，实际电路构造因R1CS约束的要求需要引入中间变量降低次数。
+
+\subsection{中间层SM3电路设计}
+\vspace{0.2cm}
+
+
+中间层的电路约束实现流压缩函数的计算约束，实例化底层密码学原语的组件，在Sm3compresstion的模板中进一步实例化置换函数、布尔函数等子组件，实现对单个消息块的压缩计算。
+
+\begin{table}[h]
+    \centering 
+    \caption{中间层SM3电路主要模板}
+    \label{midd}
+    % \begin{tabular}{|c|c|c|c|c|c|}
+    \begin{tblr}
+    {
+        colspec    ={Q[c,m] Q[c,m] Q[c,m] Q[c,m] Q[c,m] Q[c,m]},% {X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]},
+        hline{1,Z} = {wd=.08em},
+        hline{2}   = {wd=.05em},
+        % row{1}     = {font=\bfseries},
+    }
+    
+    电路功能 & 电路名称 & 电路模板\\
+    消息扩展 & extension.circom & template Wj(),Wj1()  \\
+    置换函数 & p.circom & template P(ra, rb)  \\
+    布尔函数$FF,GG$函数  & ff.circom,gg.circom &  template FF00(n),FF16(n),GG00(n),GG16(n)\\
+    计算中间变量 & ss.circom,tt.circom &  template SS1(),SS2(),TT1(),TT2() \\
+    % \end{tabular}
+\end{tblr}
+\end{table}
+
+其中，$FF,GG$函数的逻辑运算同样可以用算术表达式表示为：
+\[
+    \forall \, j \in [16, 63], \quad FF = ab+ac+bc -2abc
+    \quad GG = ab-ac+c
+\]
+
+对应的约束分别为：
+$$\begin{aligned}
+    &out[k] <== ab[k] + ac[k] + bc[k] - 2*a[k] * bc[k]\\
+    &out[k] <== a[k] * (b[k]-c[k]) + c[k]
+\end{aligned}$$
+
+\subsection{顶层SM3电路设计}
+\vspace{0.2cm}
+
+
+顶层的电路约束是对整个 SM3 哈希算法入口的约束，处理输入消息的填充、初始哈希值的生成以及消息块的迭代处理。在顶层电路约束中，实例化了中间层的Sm3compression组件，将输入消息分块，并将每个块传递给 Sm3compression 组件进行压缩计算，最终输出哈希值。
+
+\begin{table}[h]
+    \centering 
+    \caption{顶层层SM3电路主要模板}
+    \label{top}
+    % \begin{tabular}{|c|c|c|c|c|c|}
+    \begin{tblr}
+    {
+        colspec    ={Q[c,m] Q[c,m] Q[c,m] },% {X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]},
+        hline{1,Z} = {wd=.08em},
+        hline{2}   = {wd=.05em},
+        % row{1}     = {font=\bfseries},
+    }
+    
+    电路功能 & 电路名称 & 电路模板\\
+    压缩函数验证函数 & sm3compression\_function.circom & - \\    
+    压缩函数 & sm3compression.circom & template Sm3compression() \\
+    
+    SM3算法入口  & sm3.circom &  template SM3(nBits)\\
+
+    % \end{tabular}
+\end{tblr}
+\end{table}
+
+上表\ref{top}给出了顶层SM3算法的电路设计，其中为了减少电路内部的约束数量，设计压缩函数验证函数作为外部函数单独计算哈希值，使用<$--$操作符对模板的正式输出信号进行单向赋值，将计算结果导入电路。再通过===操作符对输出信号施加约束，从而保证电路的可验证性。
+
+由于SM3压缩函数的每轮寄存器（$ABCD$，$EFGH$）迭代存在冗余约束，通过使用状态变量替换\cite{CN109547192B}，每4轮迭代用第1轮的寄存器值来替换后3轮迭代的状态变量，使迭代过程中的中间状态变量及状态变量的约束都被简化，替换结果如下：对于$\forall \, j \in \{0,4,8,\dots 60\}$,
+
+% \noindent
+% $
+$\begin{array}{l}
+    \textbf{第} \;\;\; j \;\;\; \textbf{轮}:\\
+    SS_{0,j} \leftarrow A_{j} \lll 12\\
+    SS_{1,j}\leftarrow (SS_{0,j} +E_j +T'_{j} )\lll7\\
+    TT_{1,j}\leftarrow F{{F}_{j}}(A_j,B_j,C_j)+D_j+SS_{2,j}+{{W'}_j} \\ 
+    TT_{2,j}\leftarrow G{{G}_{j}}(E_{j},F_{j},G_{j})+H_{j}+SS_{1,j}+{{W}_{j}} \\
+    A_{j+1} \leftarrow TT_{1,j} \\
+     E_{j+1} \leftarrow P_0(TT_{2,j})\\
+\end{array}$
+
+$\begin{array}{l}
+
+    \textbf{第}\;j+1\;\textbf{轮}:\\
+    SS_{0,j+1} \leftarrow A_{j+1} \lll 12\\
+    SS_{1,j+1}\leftarrow (SS_{0,j+1} +E_j +T'_{j+1} )\lll7\\
+    TT_{1,j+1}\leftarrow F{{F}_{j+1}}(A_{j+1},A_j,B_j\lll 9)+C_j+SS_{2,j+1}+{{W}_{{{j+1}'}}} \\ 
+    TT_{2,j+1}\leftarrow G{{G}_{j+1}}(E_{j+1},E_{j},F_{j}\lll 19)+G_{j}+SS_{1,j+1}+{{W}_{j+1}} \\ 
+    A_{j+2} \leftarrow TT_{1,j+1} \\ 
+    E_{j+2} \leftarrow P_0(TT_{2,j+1})\\
+\end{array}$
+
+$\begin{array}{l}
+    \textbf{第}\;j+2\;\textbf{轮}:\\
+    SS_{0,j+2} \leftarrow A_{j+2} \lll 12\\
+    SS_{1,j+2}\leftarrow (SS_{0,j+2} +E_j +T'_{j+2} )\lll7\\
+    TT_{1,j+2}\leftarrow F{{F}_{j+2}}(A_{j+2},A_{j+1},A_j \lll 9)+B_j \lll 9+SS_{2,j+2}+{{W}_{{{j+2}'}}} \\ 
+    TT_{2,j+2}\leftarrow G{{G}_{j+2}}(E_{j+2},E_{j+1},E_{j}\lll19)+F_{j}\lll19+SS_{1,j+2}+{{W}_{j+2}} \\ 
+    A_{j+3} \leftarrow TT_{1,j+2} \\
+     E_{j+3} \leftarrow P_0(TT_{2,j+2})\\
+\end{array}$
+
+$\begin{array}{l}
+    \textbf{第}\;j+3\;\textbf{轮}\\
+    SS_{0,j+3} \leftarrow A_{j+3} \lll 12\\
+    SS_{1,j+3}\leftarrow (SS_{0,j+3} +E_j +T'_{j+3} )\lll7\\
+    TT_{1,j+3}\leftarrow F{{F}_{j+3}}(A_{j+3},A_{j+2},A_{j+1}\lll9)+A_j \lll 9+SS_{2,j+3}+{{W}_{{{j+3}'}}} \\ 
+    TT_{2,j+3}\leftarrow G{{G}_{j+3}}(E_{j+3},E_{j+2},E_{j+1}\lll19)+E_{j}\lll19+SS_{1,j+3}+{{W}_{j+3}} \\ 
+    D_{j+4} \leftarrow A_{j+1} \lll 9\\
+    C_{j+4} \leftarrow A_{j+2} \lll 9\\
+    B_{j+4} \leftarrow A_{j+3}\\
+    A_{j+4} \leftarrow TT_{1,j+3} \\ 
+    H_{j+4} \leftarrow E_{j+1} \lll 19\\
+    G_{j+4} \leftarrow E_{j+2} \lll 19\\
+    F_{j+4} \leftarrow E_{j+3}\\
+    E_{j+4} \leftarrow P_0(TT_{2,j+3})\\
+
+\end{array}$
+
+
+通过这种替换，可以减少对后3轮寄存器BCD、FGH的值的约束检查。每4轮迭代，只需要检验4轮A寄存器和E寄存器的更新，即$A_{j+1},A_{j+2},A_{j+3},A_{j+4}$,
+$E_{j+1},E_{j+2},E_{j+3},E_{j+4}$，以及1轮BCDFGH寄存器的更新$B_{j+4}$,$C_{j+4}$,$D_{j+4}$,$F_{j+4}$,$G_{j+4}$,
+$H_{j+4}$，对于每一个消息块的64轮压缩过程，一共减少了$16*3*6=288$次值的约束。
+
+
+\section{SM3电路证明生成和验证}
+
+基于 Circom 的 SM3 零知识证明电路的实现与验证过程通过snarkjs工具链完成。snarkjs提供了一套简洁的工具链，通过Node.js环境实现zk-SNARK证明系统。
+ 
+Plonk证明系统的生成需要先进行可信设置，用于生成证明和验证所需的公共参数。包括通用可信设置和电路特定的可信设置两个阶段。
+
+\textbf{通用可信设置:}
+在通用可信设置阶段使用 snarkjs powersoftau 命令链完成，用于生成多项式承诺方案所需的初始参数以及一组 $\tau^i$ 的承诺。
+
+
+Plonk 的可信设置采用多方计算协议，每个参与者都会收到一个质询，并安全地生成响应。更新公共参数时密钥值的乘法结果称为有毒废物，如果所有有毒废物都被泄露，恶意用户可以用虚假的解决方案创建有效的零知识证明，并可以从现有证明中提取私有解决方案。因此，通过Powers of Tau 的多方贡献熵源可以确保生成的公共参数不被单一方控制，从而提升可信度，保证结果仅在所有参与者均作恶的情况下才不安全。在完成多轮熵源贡献后，可以生成最终的Powers of Tau文件。
+
+在基于国密算法的零知识证明系统中，支持一个消息块的哈希证明电路需要的多项式阶数至少为17次，如下图\ref{genpowersoftau}。
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=\textwidth]{fig/32potau.png}
+    \caption{生成powersoftau}
+    \label{genpowersoftau}
+\end{figure}
+
+
+\textbf{特定可信设置：}
+在生成电路特定的可信设置中，Plonk会基于电路的R1CS文件和最终的Powers of Tau参数，生成电路专属的可信设置。生成 .zkey 文件，其中包含证明所需的电路专属结构化参考字符串SRS。该文件中还包含了验证密钥、公钥以及生成证明所需的附加信息。
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=1\textwidth]{fig/32setup.png}
+    \caption{电路特定的可信设置}
+    \label{setup}
+\end{figure}
+ 
+\textbf{Witness 生成:}
+基于电路的输入和所有约束条件生成witness。在 Circom 工具链中，通过调用 .wasm 文件和input.json文件执行 calculatewitness 计算，为特定输入生成电路中所有变量的值，得到见证文件，如下图\ref{witness}所示。
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=\textwidth]{fig/32witness.png}
+    \caption{生成witness}
+    \label{witness}
+\end{figure}
+
+
+\textbf{证据和验证密钥生成：}
+如下图\ref{vkey}所示，可信设置结束并计算得到见证后，证明方通过见证和zkey文件生成零知识证明文件proof.json，并同时生成公共输入文件public.json。其中，零知识证明文件包含了证明的核心数据，而公共输入文件则记录了电路的公开输入，确保验证过程中仅公开必要的信息。
+
+
+接下来，证明方可以从可信设置生成的 zkey 文件中提取仅包含验证证明所需的公开参数和验证密钥，生成验证密钥文件。验证密钥文件将用于后续的证明验证，可以公开供验证者使用，确保验证方能够在无需访问 witness 的前提下验证正确性。
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=\textwidth]{fig/32state.png}
+    \caption{提取公共参数和验证密钥}
+    \label{vkey}
+\end{figure}
+
+
+\textbf{验证：}
+
+最后验证者利用验证密钥、证明和公共输入对生成的证明进行验证，验证系统将检查证明的正确性，如下图\ref{finalv}。
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=\textwidth]{fig/32vkey.png}
+    \caption{验证过程}
+    \label{finalv}
+\end{figure}
+
+上图\ref{finalv}的第一个验证通过，表明生成的证明符合电路的约束条件，且未泄露任何隐私信息，这体现了该零知识证明系统的完备性。图\ref{finalv}的第二个验证中，proof1.json文件是通过修改正确proof文件中的A的部分比特值得到的，调用snarkjs plonk 的verify命令验证后报错并提示proof构建错误，这保证了此零知识证明系统的可靠性。
+
+
+\section{本章小结}
+本章系统地介绍了基于国密SM3算法的零知识证明电路设计思路及 zk-SNARK 证明与验证流程。将SM3 算法结构和逻辑功能逐层拆解为电路模块，包括底层的模加、异或与移位组件，中间层的逻辑函数与压缩函数结构，以及顶层对消息块的整体调度与哈希输出，从而实现了完整的算术电路约束建模。
+
+在电路实现方面，本章详细介绍了基于 Circom 电路语言构建的 SM3 电路，并借助 snarkjs 工具链完成了电路的编译、witness 计算、证明生成与验证过程。通过通用可信设置与电路特定设置相结合，构建了符合 Plonk 协议的结构化参考字符串SRS，并成功生成 .zkey、proof.json、public.json 和验证密钥等关键文件，实现对 SM3 哈希计算过程正确性的证明。
+

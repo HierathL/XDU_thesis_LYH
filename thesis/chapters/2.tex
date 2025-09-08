@@ -1,0 +1,510 @@
+
+\chapter{背景知识}
+
+本章第一部分首先以Plonk作为ZK-SNARK的代表性协议，介绍ZK-SNARK如何将论证问题转换为零知识证明的算术化过程，以及Plonk生成电路的各类约束。第二部分介绍用来构建电路的国密SM3哈希算法，介绍SM3算法的流程。第三部分介绍目前零知识领域设计电路的主流语言。
+
+
+
+
+\section{Plonk算法介绍}
+早期Pinocchio，Groth16等协议使用的电路表达形式为R1CS，Plonk的电路编码给出了一个通用的约束方式。 后续Plonkish方案将多项式的编码应用到了极致，不仅支持算术电路中的加法门和乘法门，还可以支持更灵活的自定义门(custom gate)与查表门(lookup gate)。
+
+\subsection{门约束}\label{gate}
+\vspace{0.2cm}
+
+
+Plonk用来描述2-扇入的n门m线的算术电路的约束系统$\constsystem=(\vars,\selectors)$定义如下：如果对于每个$i\in [n]$，都满足以下等式，那么$\assignment \in \F^{m}$\emph{满足}约束$\constsystem$。
+\[(\selleft)_i\cdot \assignment_{\lvar_i} + (\selright)_i \cdot \assignment_{\rvar_i} + (\selout)_i \cdot \assignment_{\ovar_i} + (\selmult)_i\cdot (\assignment_{\lvar_i}\assignment_{\rvar_i}) + (\selconst)_i =0.\]
+其中，$\vars=(\lvar,\rvar,\ovar)$是$\constsystem$的左、右、输出序列；$\selectors = (\selleft,\selright,\selout,\selmult,\selconst)\in (\F^n)^5$是“选择器向量”。 
+
+Plonk的通用门约束可以被实例化以下三类约束，
+\begin{itemize}
+  \item{\textbf{算术电路约束:}}
+  每个门是一个加法门或乘法门，在约束系统中定义的算术电路约束为：
+  对于$m$个导线，对应索引$i\in [m]$。对于每个$i\in [n]$， 设$\lvar_i,\rvar_i,\ovar_i$分别为$i$门左/右/输出线的索引，算术电路的常量选择向量设置为$(\selconst)_i=0$
+
+  乘法门设置为：$(\selleft)_i=0,(\selright)_i=0,(\selmult)_i=1,(\selout)_i=-1$
+
+  加法门设置为：$(\selleft)_i=1,(\selright)_i=1,(\selmult)_i=0,(\selout)_i=-1$ 
+
+  还可以通过使用$(\selleft)_i,(\selright)_i$的其他非零值来获得“线性组合门”。
+  \item{\textbf{布尔约束:}}
+  对于一些$j\in [m]$，强制执行布尔约束$\assignment_j \in \set{0,1}$。 可以对$i\in [n]$进行以下设置：
+  \[\lvar_i=\rvar_i=j,(\selleft)_i=-1, (\selmult)_i=1, (\selright)_i=(\selout)_i = (\selconst)_i =0.\]  
+  
+  \item{\textbf{强制公共输入:}}
+  设置一些常量值$\assignment_1,\ldots\assignment_\ell$约束$\assignment_j = \inp_j$，可以对$i\in [n]$进行以下设置：
+  \[\lvar_i=j,    (\selleft)_i=1 ,(\selmult)_i= (\selright)_i=(\selout)_i = 0 , (\selconst)_i =-\inp_j.\]  
+\end{itemize}
+
+\subsection{排列检查和复制约束}
+\vspace{0.2cm}
+除了门约束之外，Plonk还使用排列检查验证“两个位置不同的变量取同一值”的复制约束，保证门之间线赋值的一致性。对于$f,g\in \polysofdeg{d}$和一个排列$\sigma :[n]\to [n]$，定义两个多项式$\idpoly, \sigpoly \in \mathbb{F}_{<n}[X]$ 满足恒等置换$\idpoly(\hgen^i) = i$, 目标置换$\sigpoly(\hgen^i) = \sigma(i)$ for all $i \in [n]$。
+
+用一个范围多项式协议来证明$g=\sigma(f)$的方案如下：
+
+\begin{algorithm}[H]
+  \caption{排列检查协议}
+  \KwIn{多项式 $f, g \in \mathbb{F}_{<n}[X]$,置换 $\sigma: [n] \to [n]$}
+  \KwOut{$\acc$ 如果 $f(\hgen^i) = g(\hgen^{\sigma(i)})$ for all $i\in [n]$, otherwise \texttt{rej}}
+  \SetKwFunction{Verifier}{$\verpoly$}
+  \SetKwFunction{Prover}{$\prvpoly$}  
+
+  \Verifier 随机选择 $\beta, \gamma \gets \mathbb{F}$，发送给 \Prover \;
+  \Prover 计算多项式 $f', g'$：
+  \[
+  f'(X) \gets f(X) + \beta \cdot \idpoly(X) + \gamma \quad 
+  \] 
+  % \tcp*{\text{（满足 } $f'(\hgen^i) = f(\hgen^i) + \beta i + \gamma$ \text{）}}
+  \[
+  g'(X) \gets g(X) + \beta \cdot \sigpoly(X) + \gamma \quad 
+  \] 
+  % \tcp*{\text{（满足 } $g'(\hgen^i) = g(\hgen^i) + \beta \sigma(i) + \gamma $\text{）}}
+
+  \Prover 构造累加多项式 $Z \in \polysofdeg{n}$：$Z(\hgen^1) = 1$\;
+  \For{$i = 2$ \KwTo $n$}{
+      $$
+      Z(\hgen^i) = \prod_{1 \leq j < i} \frac{f'(\hgen^j)}{g'(\hgen^j)}
+      $$
+  }
+  发送 $Z$ 给 \Verifier \;
+  \Verifier 检查 $\forall a \in \dom$：
+  \begin{itemize}
+    \item $L_1(a) \cdot (Z(a) - 1) = 0$\tcp*{初始条件验证}
+    \item $Z(a) \cdot f'(a) = g'(a) \cdot Z(a \cdot \hgen)$\tcp*{递推关系验证}
+  \end{itemize}
+  
+  % \lIf{all checks pass}{\Return \texttt{acc}}
+  % \lElse{\Return \texttt{rej}}
+  \If{所有检查通过}{
+    \Return $\acc$ \;
+  }
+  \Else{
+      \Return $\mathsf{rej}$ \;
+  } 
+\end{algorithm}
+
+Plonk 的排列检查将每个元素以及有关它在序列中的位置的一些信息编码为唯一不可约多项式，即使元素没有以相同的顺序列出，也可以通过将所有不可约多项式编码元素相乘来检查两组是否相等。
+
+
+
+\subsection{多项式编码}
+\vspace{0.2cm}
+根据Schwartz-Zippel 引理，获得一组电路约束后，证明者可以通过构造多项式，实现对约束的压缩，以实现零知识证明系统的简洁性。
+
+不同于Groth16构造QAP多项式，Plonk系统使用 Lagrange 插值构造多项式，每个门的输入、输出被映射到一个插值多项式。
+
+\begin{itemize}
+  \item   
+  $ \prvpoly$ 计算三个多项式 $f_L,f_R,f_O\in \polysofdeg{n}$,  $i\in [n]$
+  \[f_L(\hgen^ i)= \assignment_{\lvar_i},f_R(\hgen^i)= \assignment_{\rvar_i},f_O(\hgen^i)= \assignment_{\ovar_i}.\]
+  并向 $\ideal$发送 $f_L,f_R,f_O$ .
+  \item $\prvpoly$和$\verpoly$使用$(f_L,f_R,f_O)$和自身之间的排列$\sigma$运行扩展排列检查协议，检查$(f_L,f_R,f_O)$是否满足复制约束$\partof{\constsystem}$。
+  \item $\verpoly$ 计算“公共输入多项式” 
+  \[\pubinppoly(X) \defeq \sum_{i\in [\ell]} -\inp_i \cdot L_i(X) \]
+  \item $\verpoly$在$\dom$上检查
+  \[\selleft \cdot f_L + \selright \cdot f_R + \selout \cdot f_O + \selmult\cdot f_L\cdot f_R+ (\selconst+\PI) =0,\]
+  
+
+\end{itemize}
+
+
+\subsection{多项式承诺方案}
+\vspace{0.2cm}
+
+
+证明方为了对多项式实现绑定和隐藏，需要使用多项式承诺方案，通过对多项式的承诺隐藏原始多项式的系数，并且可以与验证方公开共享，同时不透露有关原始多项式的任何信息。Plonk采用了Kate\cite{kate}的多项式承诺方案,以证明$t$个多项式在评估点$\{z_i\}$的值分别为$\{s_i\}$为例，多项式承诺方案如下:
+
+\begin{algorithm}[H]
+  \SetAlgoLined
+  % \DontPrintSemicolon
+  \SetKwInput{KwIn}{输入}
+  \SetKwInput{KwOut}{输出}
+  \SetKwFunction{Setup}{\textbf{Setup}}
+  \SetKwFunction{Commit}{\textbf{Commit}}
+  \SetKwFunction{Open}{\textbf{Open}}
+  \SetKwFunction{Verify}{\textbf{Verify}}
+  \SetKw{Return}{返回}
+
+
+  \KwIn{安全参数 $\lambda$，多项式次数上界 $d$}
+  \KwOut{公共参数 $\text{$\srs0$}$}
+
+  \BlankLine
+  \Setup{$1^\lambda, d$} \;
+  \Indp
+    生成随机 $\tau \in \mathbb{F}$ \;
+    $\text{$\srs0$} \gets \left( \left[1\right]_1, \left[\tau\right]_1, \dots, \left[\tau^d-1\right]_1, \left[1\right]_2, \left[\tau\right]_2 \right)$ \;
+    \Indm
+    \Return{$\srs0$} \tcp*{Setup完成后销毁 $\tau$}
+
+
+  \BlankLine
+  \Commit{$\text{$\srs0$},\; f$} \;
+  \Indp
+   $f(X) = \sum_{i=0}^d c_i X^i$ \;
+    $\cm \gets \sum_{i=0}^d c_i \left[\tau^i\right]_1$ \tcp*{基于 $\tau$ 的多项式承诺}
+    \Indm
+    \Return{$\cm$}
+ 
+
+  \BlankLine
+  \Open{$\{\cm_i\},\{z_i\},\{s_i\}$} \tcp*{在$z_1=\ldots=z_t=z$的情况下}
+  \Indp
+    \verpc 发送随机$\gamma\in \F$\;
+
+    % \prvpc 计算多项式
+    $h(X)\gets \sum_{i=1}^t \gamma^{i-1}\cdot \frac{f_i(X)-f_i(z)}{X-z} $ \tcp*{构造商多项式}
+    $W\gets \enc1{h(x)}$\;
+
+    \Indm
+    \Return{$W$}
+  
+
+  \BlankLine
+  \Verify{$\{\cm_i\},\{z_i\},\{s_i\},W$} \;
+  \Indp
+  $F\gets \sum_{i\in [t]} \gamma^{i-1} \cdot \cm_i$\;
+   $v\gets \enc1{\sum_{i\in [t]} \gamma^{i-1}\cdot s_i}$\;
+    \If{$e(F-v,\enc2{1})\cdot e(-W,\enc2{x-z} )=1$}{
+      \Return{\textsf{接受}}
+    }
+
+  \Indm
+
+  \caption{KZG 多项式承诺方案}
+\end{algorithm}
+
+
+
+$\verpc$对最后的承诺和多项式值进行计算验证,公开信息是多项式的承诺以及多项式在某个点“打开”的值，证明者通过计算商多项式证明知道多项式的知识。在至少有一方销毁有毒废料保证SRS可信的情况下，证明者不泄露任何多项式的具体信息，验证者也可以确定某个多项式的值是可信的。
+
+\subsection{范围约束}\label{halo2}
+\vspace{0.2cm}
+
+正如\ref{gate}中提到，布尔约束表示为：$a \ast (1 - a) = 0$。该约束仅在$a = 0$或$a = 1$时成立。如果将布尔约束扩大到范围约束，可以通过多项式约束限制某一单元的取值集合。例如：
+\begin{itemize}
+    \item 将$a$约束在$[0..5]$范围内：
+    \[ a \cdot (1 - a) \cdot (2 - a) \cdot (3 - a) \cdot (4 - a) = 0 \]
+    
+    \item 将$c$限定为7或13：
+    \[ (7 - c) \cdot (13 - c) = 0 \]
+\end{itemize}
+
+其核心原理是构造多项式约束，使多项式的根对应所有允许的取值。这是Plonk方案特有的实现，因为在R1CS电路中，约束形式被限定为$a \ast b = c$，多项式最高次数为2，如果需要更高次约束，需要引入新的电路门，增加约束数量。但对于支持Plonkish的电路，可以支持任意次数的多项式约束，从而实现范围约束。
+
+对于小规模数据集$\{(x_i,y_i)\}$的多项式约束$f(X) = Y$，可以采用拉格朗日插值法生成。以生成2比特变量的spread为例，将2比特值映射为零比特交错展开形式：
+\[
+\begin{array}{rcl}
+00 & \rightarrow & 0000 \\
+01 & \rightarrow & 0001 \\
+10 & \rightarrow & 0100 \\
+11 & \rightarrow & 0101 
+\end{array}
+\implies
+\begin{array}{rcl}
+0 & \rightarrow & 0 \\
+1 & \rightarrow & 1 \\
+2 & \rightarrow & 4 \\
+3 & \rightarrow & 5 
+\end{array}
+\]
+
+构造拉格朗日基多项式如下，其中，$k=4$，$L_j(X)$在$X=x_j$处取值为1，在其他$x_i (j \neq i)$处为0。
+\[ L_j(X) = \prod_{\substack{0 \leq m < k \\ m \neq j}} \frac{x - x_m}{x_j - x_m} \]
+
+具体展开得到四个基多项式：
+\[
+\begin{array}{ccc}
+L_0(X) & = & \frac{(X-3)(X-2)(X-1)}{(-3)(-2)(-1)} \\
+L_1(X) & = & \frac{(X-3)(X-2)(X)}{(-2)(-1)(1)} \\
+L_2(X) & = & \frac{(X-3)(X-1)(X)}{(-1)(1)(2)} \\
+L_3(X) & = & \frac{(X-2)(X-1)(X)}{(1)(2)(3)}
+\end{array}
+\]
+
+最终的多项式约束表达式为：
+$$
+0 \cdot L_0(X) + 1 \cdot L_1(X) + 4 \cdot L_2(X) + 5 \cdot L_3(X) - f(X) = 0
+$$
+
+\subsection{查表约束}
+\vspace{0.2cm}
+
+
+如果在 Plonk 电路中接入查表门，Plonk 协议会通过查找事先预设的表格，用其输入输出关系是否能在表中找到对应的行来判断是否合法。如果表中存在这样的条目，那么这个门合法，否则被视为非法。
+
+下面介绍Halo2电路的查找论证方案。
+
+首先定义全集向量 $\vec{t}=(t_0, t_1, t_2, \cdots, t_{n-1})$，表格中不存在相同元素；查询子集向量 $\vec{f}=(f_0, f_1, f_2, \cdots, f_{m-1})$，要证明 $\vec{f}\subseteq\vec{t}$。假设$\vec{f},\vec{t}$的一个置换分别为$\vec{f}',\vec{t}'$，采用大乘积论证来约束这两个置换关系：
+$$
+\frac{z(\omega\cdot X)}{z(X)}=\frac{(f(X)+\beta)(t(X)+\gamma)}{(f'(X)+\beta)(t'(X)+\gamma)}
+$$
+$$
+L_0(X)\cdot(f'(X)-t'(X)) = 0, \quad \forall x\in H
+$$
+
+置换论证$Z(X)$约束了置换关系，但还未对具体的置换条件进行约束，为了能够证明$\vec{f}\subseteq\vec{t}$，需要两对置换满足以下条件：
+\begin{itemize}
+  \item $\vec{f}'$ 中相同元素排列在一起，通过排序实现
+  \item $\vec{f}'$中排在一起的相同元素的第一个元素存在于$\vec{t}'$中 
+\end{itemize}
+即 $f'_i=f'_{i-1}$ 或者 $f'_i=t'_i$。
+
+通过拉格朗日基进行多项式编码得到 $t(X)$, $f(X)$, $f(X)'$ 和 $t'(X)$后，则可以表示为：
+$$
+(f'(X)-f'(\omega^{-1}\cdot X))\cdot (f'(X)-t'(X)) = 0, \quad \forall x\in H
+$$
+
+此外，查询子集有可能只满足$f'_i=f'_{i-1}$，还需要限制$f'_0=t'_0$：
+$$
+L_0(X)\cdot(f'(X)-t'(X)) = 0, \quad \forall x\in H
+$$
+
+通过这些约束规则限制了$\vec{f}'\subseteq\vec{t}'$，等价于限制了$\vec{f}\subseteq\vec{t}$
+
+% https://github.com/sec-bit/learning-zkp/blob/master/plonk-intro-zh/7-plonk-lookup.md
+
+
+% 针对的场景为：
+
+% \begin{itemize}
+%     \item \textbf{Preprocessed polynomials} 为：用于描述 lookup values 的多项式 \( t \in \mathbb{F}_{<n+1}[X] \)。
+%     \item \textbf{Inputs 输入} 为：\( f \in \mathbb{F}_{<n}[X] \)。
+% \end{itemize}
+
+% 相应协议为：
+
+% \begin{enumerate}
+%     \item 令 \( s \in \mathbb{F}^{2n+1} \) 为 \( (f, t) \) sorted by \( t \)。通过两个多项式 \( h_1, h_2 \in \mathbb{F}_{<n+1}[X] \) 来表示 \( s \)。对于 \( i \in [n+1] \)，有 \( h_1(g^i) = s_i \)，\( h_2(g^i) = s_{n+i} \)。【其中 \( g \) 为 \( n + 1 \)-th root of unity，即 \( g^{n+1} = 1 \)。有 \( h_1(1) = s_{n+1} = h_2(g) \)。】
+
+%     \item Prover \( P \) 按如上规则计算出以上多项式 \( h_1, h_2 \)，将多项式 \( h_1, h_2 \) 发送给理想第三方 \( Z \)。
+
+%     \item Verifier \( V \) 发送给 \( P \) 随机 challenge 值 \( \beta, \gamma \in \mathbb{F} \)。
+
+%     \item Prover \( P \) 计算多项式 \( Z \in \mathbb{F}_{n+1}[X] \) that aggregates the value \( F(\beta, \gamma)/G(\beta, \gamma) \)：
+%         \begin{enumerate}
+%             \item 令 \( Z(g) = 1 \)；
+%             \item 当 \( 2 \leq i \leq n \) 时，令：【拆分的思想为与 \( h_1, h_2 \) 呼应。】
+%                 \[
+%                 Z(g^i) = \frac{(1+\beta)^{i-1}\prod_{j<i}(\gamma + f_j)\prod_{j<i}(\gamma(1+\beta) + t_j + \beta t_{j+1})}{\prod_{j<i}(\gamma(1+\beta) + t_j + \beta t_{j+1})(\gamma(1+\beta) + s_{n+j} + \beta s_{n+j+1})}
+%                 \]
+%             \item 令 \( Z(g^{n+1}) = 1 \)。
+%         \end{enumerate}
+
+%     \item \( P \) 将多项式 \( Z \) 发送给 \( Z \)。
+
+%     \item \( V \) 验证多项式 \( Z \) 确实是如上格式且 \( Z(g^{n+1}) = 1 \)。\( V \) 将验证所有的 identities \( x \in H = \{g, \cdots, g^{n+1} = 1\} \)，以下等式均成立：【同时已约定 \( H \) 的 Lagrange base 表示为：对 \( i \in [n+1] \)，有 \( L_i(g^i) = 1 \)；对任意的 \( j \neq i \)，有 \( L_i(g^j) = 0 \)。】
+%         \begin{itemize}
+%             \item \( L_1(x)(Z(x) - 1) = 0 \)
+%             \item 
+%             \[\begin{array}{cc}
+%                 (x - g^{n+1})Z(x)(1 + \beta) \cdot (\gamma + f(x))(\gamma(1 + \beta) + t(x) + \beta t(g \cdot x)) \\
+%                 = \\
+%                 (x - g^{n+1})Z(g \cdot x)(\gamma(1 + \beta) + h_2(x) + \beta h_2(g \cdot x))(\gamma(1 + \beta) + h_1(x) + \beta h_1(g \cdot x))
+                
+%             \end{array} 
+%             \] 
+            
+                
+%                 【核心思想是计算 \( Z(g^i)/Z(g^{n+1}) \)】【此处 Verifier 的计算具有 the highest degree。】
+%             \item \( L_{n+1}(x)(h_1(x) - h_2(g \cdot x)) = 0 \) 【因为之前有约定 \( h_1(1) = h_2(g) = s_{n+1} \)】
+%             \item \( L_{n+1}(x)(Z(x) - 1) = 0 \)
+%         \end{itemize}
+% \end{enumerate}
+
+% 有：【6.b）中，可再引入 polynomial commitment 来证明，其中有 \( n \) 个元素，\( t \) 有 \( n + 1 \) 个元素，\( Z \) 有 \( n + 1 \) 个元素，vanishing polynomial \( H \) 有 \( n + 1 \) 元素，因此最终的 quotient polynomial 中元素数为：\( n + (n + 1) + (n + 1) - (n + 1) = 2n + 1 \)。整个 proof size 为 \( (3n + 3) + (2n + 1) = 5n + 4 \)。】
+
+\section{SM3算法介绍}
+ 
+SM3\cite{sm3}是由中国国家密码管理局于2010年发布的国家密码行业标准（GM/T 0004-2012），2016年发布为国家密码杂凑算法标准(GB/T 32905—2016)，设计目标是为我国信息安全应用提供一种自主可控的杂凑算法，适用于数字签名、消息认证码（MAC）、伪随机数生成等场景。SM3与国际标准SHA-256同属Merkle-Damgård结构的迭代型杂凑算法，但通过独特的压缩函数设计增强了安全性。  
+
+SM3密码杂凑算法压缩函数整体结构与SHA-256相似，但是增加了多种新的设计技术，包括增加 16步全异或操作、消息双字介人、增加快速雪崩效应的P置换等。能够有效地避免高概率的局部碰撞，有效地抵抗强碰撞性的差分分析、弱碰撞性的线性分析和比特追踪法等密码分析。SM3密码杂凑算法合理使用字加运算，构成进位加4级流水，在不显著增加硬件开销的情况下，采用P置换，加速了算法的雪崩效应，提高了运算效率。\cite{XAQY201611004}
+
+
+
+国密SM3杂凑算法通过填充和迭代压缩计算，将任意长度的消息输入输出为256比特的杂凑值。SM3的主要计算流程如图\ref{sm3stream}所示。
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.5\textwidth]{fig/sm3.jpg}
+    \caption{SM3算法计算流程}
+    \label{sm3stream}
+\end{figure}
+
+
+SM3的主要算法由消息填充、消息扩展和压缩函数等组成。
+\begin{itemize}
+    \item 消息填充：将原始输入消息填充至满足长度为 512 位的倍数，其中，$l+1+k\equiv 448\bmod 512$，$l$为原消息长度，1为消息末尾添加比特“1”，$k$为消息再添加“0”的最小整数。将填充后的消息按512比特进行分组。
+    \item 消息扩展：消息分组${{B}^{\left( i \right)}}$扩展生成132个字${{W}_{0}},{{W}_{1}},\ldots ,{{W}_{67}},{{W'}_{0}},{{W'}_{1}},\ldots ,{{W'}_{63}}$，用于压缩函数$CF$。
+
+    \begin{minipage}{14cm}
+    \begin{algorithm}[H]
+      
+      \caption{消息扩展过程}
+      \KwIn{512 位消息块 $B_i$}
+      \KwOut{扩展后的消息字数组 $W[0 \cdots 67]$ 和 $W'[0\cdots63]$}
+      \For{$i \gets 0$ \KwTo $15$}{
+        $W[i] \gets B_i[32i : 32(i+1)-1]$\;
+      }
+      \For{$i \gets 16$ \KwTo $67$}{
+        $W[i] \gets P_1(W[i-16] \oplus W[i-9] \oplus \text{ROTL}(W[i-3], 15)) \oplus \text{ROTL}(W[i-13], 7) \oplus W[i-6]$\;
+      }
+      \For{$i \gets 0$ \KwTo $63$}{
+        $W'[i] \gets W[i] \oplus W[i+4]$\;
+      }
+      \Return{$W, W'$}
+
+      \end{algorithm}
+    \end{minipage}
+
+    
+    \item 压缩函数：${{V}^{i+1}}=CF({{V}^{(i)}},{{B}^{(i)}}),0\le i\le nBlock$，每个消息分组和8个字寄存器的值作为每次压缩函数的输入，通过以下64轮迭代实现对8个字寄存器的更新。
+
+    \begin{minipage}{14cm}
+    \begin{algorithm}[H]
+      \caption{压缩函数}
+      \KwIn{当前向量 $V$，扩展消息 $W$, $W'$}
+      \KwOut{更新后的向量}
+      \SetKwFunction{FF}{$FF$}
+      \SetKwFunction{GG}{$GG$}
+      
+      初始化IV $(A, B, C, D, E, F, G, H) \gets V$\;
+      
+      \For{$j \gets 0$ \KwTo $63$}{
+      $SS1 \gets \text{ROTL}((\text{ROTL}(A,12) + E + \text{ROTL}(T_j, j)) \bmod 2^{32}, 7)$\;
+      $SS2 \gets SS1 \oplus \text{ROTL}(A,12)$\;
+      $TT1 \gets$ \FF{$A,B,C,j$} $+ D + SS2 + W'[j]$\;
+      $TT2 \gets$ \GG{$E,F,G,j$} $+ H + SS1 + W[j]$\;
+      $D \gets C$\; 
+      $C \gets \text{ROTL}(B, 9)$\; 
+      $B \gets A$\; 
+      $A \gets TT1$\;
+      $H \gets G$\; 
+      $G \gets \text{ROTL}(F, 19)$\; 
+      $F \gets E$\; 
+      $E \gets P_0(TT2)$\;
+      }
+      \Return{$V \oplus (A, B, C, D, E, F, G, H)$}
+      
+    \end{algorithm}
+  \end{minipage}
+%     \begin{align*}
+%   & \text{FOR }j=0\text{ TO }63 \\ 
+%  & SS1\leftarrow ((A\ll 12)+E+({{T}_{j}}\ll j))\ll 7 \\ 
+%  & SS2\leftarrow SS1\oplus (A\ll 12) \\ 
+%  & TT1\leftarrow F{{F}_{j}}(A,B,C)+D+SS2+{{W}_{{{j}'}}} \\ 
+%  & TT2\leftarrow G{{G}_{j}}(E,F,G)+H+SS1+{{W}_{j}} \\ 
+%  & D\leftarrow C,C\leftarrow B\ll 9,B\leftarrow A,A\leftarrow TT1 \\ 
+%  & H\leftarrow G,G\leftarrow F\ll 19,F\leftarrow E,E\leftarrow {{P}_{0}}(TT2) 
+% \end{align*}
+    \item 哈希输出：最终合并计算结果，生成 256 位哈希值。
+   
+\end{itemize}
+\begin{algorithm}[H]
+  \caption{SM3 哈希算法主过程}
+  \KwIn{消息 $M$}
+  \KwOut{哈希值 $H$}
+  \SetKwFunction{Pad}{Pad}
+  \SetKwFunction{Expand}{MessageExpand}
+  \SetKwFunction{Compress}{Compression}
+
+  
+  $IV \gets$ SM3 初始向量\;
+  $M' \gets$ \Pad{$M$} \tcp*{消息填充}
+  将 $M'$ 划分为 $n$ 个 512 位分组：$B_0, B_1,\cdots, B_{n-1}$\;
+  $V_0 \gets IV$\;
+  
+  \For{$i \gets 0$ \KwTo $n-1$}{
+    $W, W' \gets$ \Expand{$B_i$} \tcp*{消息扩展}
+    $V_{i+1} \gets$ \Compress{$V_i, W, W'$} \tcp*{压缩}
+  }
+  
+  \Return{$H = V_n$}
+  \end{algorithm}
+
+
+      
+
+\section{电路语言}
+
+\subsection{Circom电路}
+\vspace{0.2cm}
+
+Circom\cite{circom-docs} 是一种流行的 DSL，用于编写电路和生成 R1CS 约束，生成R1CS约束后使用 snarkjs 为 Circom 生成Plonk 证明。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.9\textwidth]{fig/circom1.png}
+  \caption{Circom电路设计流程}
+  \label{circom}
+\end{figure}
+
+在Circom构建的算术电路中，操作的是信号，包含位于 Z/pZ素数域中的字段元素，信号可以被定义为输入信号输出信号以及中间信号。Circom通过模板来创建通用电路，实例化一个模板会创建一个新的电路对象，被称为组件。电路使用 === 操作符来定义约束，创建简化的等式约束；使用 <== 运算符可以同时进行信号赋值和约束。
+
+由于旨在生成R1CS电路，在 Circom 的构造阶段，变量可以包含使用乘法、加法以及其他变量或信号的算术表达式，但约束必须是二次的，不允许包含超出二次的运算。
+
+\subsection{Halo2电路}
+\vspace{0.2cm}
+
+Halo2\cite{bowe2019recursive}是 Zcash 使用 Plonk 实现的 zk-SNARK。它配备了高度灵活的 Plonkish 算法，支持许多有用的原语，例如自定义门和查找表。Halo2使用 regions 来组织电路布局，允许多个电路操作共享相同的列结构，从而优化列利用率和证明大小。其核心抽象包括 advice 列（电路辅助输入）、fixed 列（编译时固定常量）、instance 列（电路外部输入）以及 selector 列（控制 gate 作用范围）。
+
+Halo2 在工程实现中采用 Rust 编程语言，并充分结合了 Rust 的所有权与生命周期系统来保障电路描述的类型安全与编译期检查能力。其开发接口通过 traits 抽象出芯片与配置的边界，使得高阶电路组件可以模块化重用，从而为复杂电路设计提供良好的代码结构与维护性。Halo2通过定义电路依赖的指令，构造和配置芯片来构造电路，“配置”定义电路使用的列、约束、门等，再通过“合成”使具体电路如何布线、赋值、满足前述约束。
+
+%Halo 2 是由 Electric Coin Company（ECC）提出并维护的一种用于构建零知识证明电路的领域特定语言（Domain-Specific Language, DSL）与约束系统框架，其设计目标是在保持高度灵活性的同时，提升零知识证明系统的可表达性与可扩展性。Halo 2 在继承 Halo 原始递归证明思想的基础上，引入了更加通用的门电路约束机制（custom gates）和优化的电路调度模型（region-based layout），从而实现了更低的证明开销与更强的系统组合能力，适用于如 zk-SNARK、zk-STARK 等多种零知识协议后端。
+
+% 与传统的 R1CS（Rank-1 Constraint System）描述语言不同，Halo 2 不再局限于三元乘加约束的形式，而是允许开发者定义具有任意代数关系的自定义门（custom gates）以及跨多个逻辑步骤的“多查表”（multi-lookup）结构。这一特性使得 Halo 2 能够在构造如布尔逻辑、有限域操作、密码函数（如 Poseidon、Rescue、SM3）时，显著减少约束数量，提高证明生成效率，进而降低验证时间和内存开销。
+
+% 在电路建模方面，Halo 2 使用 regions 来组织电路布局，允许多个电路操作共享相同的列结构，从而优化列利用率和证明大小。其核心抽象包括 advice 列（电路辅助输入）、fixed 列（编译时固定常量）、instance 列（电路外部输入）以及 selector 列（控制 gate 作用范围）。这类分离式设计模型不仅增强了电路调度的灵活性，还为实现门控逻辑、约束复用与查表扩展提供了机制基础。
+
+% 此外，Halo 2 在工程实现中采用 Rust 编程语言，并充分结合了 Rust 的所有权与生命周期系统来保障电路描述的类型安全与编译期检查能力。其开发接口通过 traits 抽象出芯片（Chip）与配置（Config）的边界，使得高阶电路组件（如 Merkle Tree、哈希函数、加法器等）可以模块化重用，从而为复杂电路设计提供良好的代码结构与维护性。
+
+% 总之，Halo 2 是一种面向未来的零知识电路开发平台，其学术价值体现在对灵活约束表达、电路复用建模及高效证明调度机制的系统性整合。在密码学协议、电路编译器研究及实际 zk-rollup 应用开发中，Halo 2 为构建高性能且通用性的证明系统奠定了理论与实践基础。
+
+
+% \begin{itemize}
+%   \item Chip 定义电路模块，类似硬件模块,表示一个电路功能单元，比如 SHA-256、XOR、Lookup 表等
+%   \item Layouter 在布线的时候安排电路元件在哪一行列放置
+  
+%   \item Config 是电路的布线结构声明，用于定义 Lookup、Advice、Fixed 等列
+%   \item AssignedCell	电路变量	在电路中布线后的一个变量，有位置、有值
+%   \item Region	一片电路区域	可以在一片区域中放一组变量，做一些列之间的约束
+%   \end{itemize}
+
+  % Halo2 的电路系统用 advice 列代表 witness，instance 列代表 public input，fixed 列代表电路中固定的部分，Plonk 中引用出来的 lookup table 就是在 fixed 列中，selector 列是 fixed 列的辅助字段，用于确定在什么条件下激活门；
+
+
+
+% % Please add the following required packages to your document preamble:
+% % \usepackage{booktabs}
+% \begin{table}[h]
+%   \begin{tabular}{@{}llllll@{}}
+%   \multicolumn{1}{c}{\textbf{组件}} & \multicolumn{1}{c}{\textbf{类型}} & \multicolumn{1}{c}{\textbf{功能}} & \multicolumn{1}{c}{\textbf{示例}}                     &  &  \\
+%   Circuit trait                   & 接口                              & 让结构体变成电路                        & impl Circuit\textless{}Fp\textgreater for MyCircuit &  &  \\
+%   advice\_column()                & 方法                              & 创建一个可以赋值的列                      & cs.advice\_column()                                 &  &  \\
+%   enable\_equality()              & 方法                              & 允许不同列之间比较值                      & cs.enable\_equality(a)                              &  &  \\
+%   create\_gate()                  & 方法                              & 添加一个代数约束                        & a + b - sum = 0                                     &  &  \\
+%   assign\_advice()                & 方法                              & 为列的某一行赋具体值                      & `assign\_advice("a", a, 0,                          &  &  \\
+%   Layouter                        & 接口                              & 布置电路区域与列赋值                      & layouter.assign\_region(...)                        &  &  \\
+%   Value\textless{}T\textgreater{} & 类型                              & 延迟赋值容器，用于电路输入                   & Value::known(Fp::from(5))                           &  &  \\
+%                                   &                                 &                                 &                                                     &  & 
+%   \end{tabular}
+%   \end{table}
+
+
+%一个各种语言比较的图片
+
+% \begin{figure}[htbp]
+%     \centering
+%     \includegraphics[scale=0.2]{fig/dsl_compare.jpg}
+%     \caption{电路编写语言比较}
+%     \label{dslcompare}
+% \end{figure}
+
+
+
+    
+
+\section{本章小结}
+本章围绕零知识证明系统的构建基础展开，系统性地介绍了 Plonk 算法的核心构成与约束机制，包括门约束、排列检查、多项式编码与承诺方案等关键技术环节，并简要分析了其在实现灵活性和验证效率之间的平衡。此外，针对处理哈希函数常见的应用需求，还介绍了 Plonk 中支持的范围约束与查表约束机制，为后续电路优化打下基础。
+
+本章还介绍了国密哈希算法 SM3 的整体结构与压缩函数的设计思路，为后续构建兼容国密的零知识电路提供算法依据。同时，对主流的电路语言 Circom 与 Halo2 进行了简要比较，介绍了将理论设计落地为具体可验证的电路结构。

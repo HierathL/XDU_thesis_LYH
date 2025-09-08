@@ -1,0 +1,501 @@
+\chapter{基于查表的SM3电路优化方案}
+由于SM3哈希函数中存在大量逻辑运算，对字的操作只能通过转换为二进制数逐位取出，单比特存储为信号，进行布尔运算，这导致了电路约束规模巨大。
+
+以异或运算为例，三个32位值$a,b,c$满足$a\oplus b=c$。如果仅使用Plonk算术门，需要使用64个门来约束输入的每个比特，然后用32个门执行32个单比特的异或操作，如果需要将32个结果位加权线性组合，还需要1个门。因此，如果只使用算术门，每个异或总共需要个97门。如果使用8位异或查找表，上述异或运算的所有算数门可以在单个查找门中完成。为了最大限度地提高效率，应在同一电路中同时使用查找门和算术门，将复杂逻辑函数的验证降解为查表一致性检验。
+
+本章主要介绍了针对国密SM3算法中的逻辑运算的查表约束优化方案和优化效果。
+
+% $\begin{array}{l}
+%     FF_{j}(A, B, C)=\left\{
+%         \begin{array}{ll}
+%     A \oplus B \oplus C & 0 \leq \mathrm{j} \leq 15 \\
+%     (A \wedge B) \vee(A \wedge C) \vee(B \wedge C) & 16 \leq \mathrm{j} \leq 63
+%     \end{array}\right. \\
+%     GG_{j}(E, F, G)=\left\{
+%         \begin{array}{ll}
+%     E \oplus F \oplus G & 0 \leq \mathrm{j} \leq 15 \\
+%     (E \wedge F) \vee(\neg E \wedge G) & 16 \leq \mathrm{j} \leq 63
+%     \end{array}\right.
+% \end{array}$
+    
+%     $\begin{array}{l}
+%     P_{0}(X)=X \oplus(X \lll 9) \oplus(X \lll 17) \\
+%     P_{1}(X)=X \oplus(X \lll 15) \oplus(X \lll 23)\\
+%     SS1\leftarrow ((A\lll 12)+E+({{T}_{j}}\lll j))\lll 7 \\ 
+%     SS2\leftarrow SS1\oplus (A\lll 12) \\ 
+%     TT1\leftarrow F{{F}_{j}}(A,B,C)+D+SS2+{{W}_{{{j}'}}} \\ 
+%     TT2\leftarrow G{{G}_{j}}(E,F,G)+H+SS1+{{W}_{j}} \\ 
+%     \end{array}$
+
+
+
+
+\section{位扩展编码}    
+% halo2采用的算术化来自于 PLONK，或者更准确地说，来自它的扩展UltraPLONK，支持自定义门和查找表。我们称之为PLONK化（ PLONKish）。
+
+% 使用"扩展"spread形式，可在加法计算时直接查表 16位 chunks 的 spread 形式。使用 Plonk 的查找表来约束 spread 形式。
+
+使用查表约束对电路的优化需要引入一种称为 \emph{位扩展(bit spreading)} 的编码机制。通过将一个 $n$ 位的二进制数通过位间插零的方式进行扩展，生成一个 $2n$ 位的新数，实现将稠密编码的字段S转化为稀疏编码。该机制的目的是将原始比特之间的关系映射到可查表结构，降低电路中约束的复杂性与非线性程度。
+
+在SM3电路的实现中，操作数均为32位字，其将被拆分为两个16位的子部分，分别记为高位（$hi$）与低位（$lo$），这两个部分各自进行位扩展操作。随后通过查表的方式逐步恢复原始比特的结构关系，从而构建形式正确的电路约束。
+
+
+spread依赖两个参数:查表位数$l$和约束范围$range$，设定约束范围为16比特，查找位数满足 $l \mid  16 $，设输入字段元素$x \in \mathbb{F}_p$，其将被拆分为 $t = 16 / l $个片：
+% $t = \frac{16}{l}$ 
+\[
+x = \sum_{i=0}^{t-1} {limb}_i \cdot 2^{i \cdot l}.
+\]
+电路中会分配这些片的值，并使用加法门重建原始值，约束其与输入一致。每个分片的值会被转换为稀疏格式：
+\[
+\text{spread}({limb}_i) = \sum_{j=0}^{l-1} b_j \cdot 2^{2j},
+\]
+其中，$b_j$ 是 ${limb}_i$ 的二进制位，这相当于在原始比特之间插入 $0$ 位。
+
+最终$x$的 spread 编码形式为：
+\[
+\text{spread}(x) = \sum_{i=0}^{t-1} \text{spread}({limb}_i) \cdot 2^{2i \cdot l}.
+\]
+
+对于一个 spread 编码后的值 $x'$，按偶数和奇数索引位将其拆解为：
+\[
+\text{even}(x') = \sum_{i=0}^{15} b_{2i} \cdot 2^i, \quad
+\text{odd}(x') = \sum_{i=0}^{15} b_{2i+1} \cdot 2^i.
+\]
+得到的even和odd将作为新的 witness 进行范围检查，确保其值在 $[0, 2^{16})$ 范围内。
+
+通过使用spread可以实现将布尔函数映射到查表操作的逻辑，并且重构简化了线性组合，将约束规模控制在16位表以内。16位spread查找表如下表所示，其中，标签可以对缩小查找的范围，对于逻辑函数中的子集分块的查找能够提高效率。
+
+\begin{table}[h]
+    \centering 
+    \caption{16位查找表}
+    \label{spread}
+    % \begin{tabular}{|c|c|c|c|c|c|}
+    \begin{tblr}
+    {
+        colspec    ={Q[c,m] Q[c,m] Q[c,m] Q[c,m]},% {X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]},
+        hline{1,Z} = {wd=.08em},
+        hline{2}   = {wd=.05em},
+        row{1}     = {font=\bfseries},
+    }
+     行号 & 标签 &  16位原始值 & 32位spread值 \\
+     0 & 0 & 0000000000000000 & 0000000000000000000000000000000 \\
+     1 & 0 & 000000000000001 & 0000000000000000000000000000001 \\
+     2 & 0 & 0000000000000010 & 0000000000000000000000000000100 \\
+     3 & 0 & 000000000000011 & 0000000000000000000000000000101 \\
+     $\ldots$ & 0 & ... & ... \\
+     $2^7-1$ & 0 & 0000000001111111 & 00000000000000000001010101010101 \\
+     $2^7$ & 1 & 0000000010000000 & 00000000000000000100000000000000 \\
+     ... & 1 & ... & ... \\
+     $2^{8}-1$ & 1 & 0000000011111111 & 00000000000000000101010101010101 \\
+     ... & 2 & ... & ... \\
+     $2^{15}-1$ & 2 & 0111111111111111 & 00010101010101010101010101010101 \\
+     ... & 2 & ... & ... \\
+     $2^{16}-1$ & 3 & 1111111111111111 & 01010101010101010101010101010101 \\
+    \end{tblr}
+\end{table}
+    % \textbf{辅助函数说明}
+    
+    % \begin{itemize}
+    %   \item \texttt{bits\_to\_fe(ctx, bits)}：将按位分配的比特序列重新组合为字段元素。
+    %   \item \texttt{spread\_limb(ctx, limb)}：对一个 limb 进行稀疏编码（插 0），并约束其原始位值。
+    % \end{itemize}
+    
+
+    % \texttt{SpreadChip} 在以下场景中尤为重要：
+    % \begin{itemize}
+    %   \item Lookup 优化的哈希函数（如 Poseidon、Keccak）；
+    %   \item 自定义逻辑电路中位运算（如 XOR、AND）建模；
+    %   \item 需要 bitwise 操作与稀疏表示的加密算法与约束结构。
+    % \end{itemize}
+    
+    
+
+
+
+
+\section{$FF,GG$函数的优化}
+
+$FF,GG$函数作为三元逻辑函数，如果按照circom电路设计，需要逐位设置约束，造成验证规模过大。可以通过spread和查表方法可以映射为一组可验证的查表关系，减少位逻辑运算生成的过多约束。
+
+当$0 \leq \mathrm{j} \leq 15$时，定义$FF_0(A,B,C) = A \oplus B \oplus C$，$GG_0(A,B,C) = A \oplus B \oplus C$；当$16 \leq \mathrm{j} \leq 63$，定义$FF_1(A,B,C) =  (A \wedge B) \vee(A \wedge C) \vee(B \wedge C)$，$GG_1(A,B,C) =(E \wedge F) \vee(\neg E \wedge G)$，便于后面章节的表述。
+
+本小节将分别介绍$FF$和$GG$函数的优化设计方案和门电路设计方案。
+
+\subsection{$FF$函数设计}\label{fffunc}
+\vspace{0.2cm}
+以1比特的输入为例，$FF$函数的真值表如下表\ref{zzb}所示。
+% 此表格可以作为模板，取消居中就是占全页宽
+\begin{table}[h]
+    \centering 
+    \caption{1-bit操作数的真值表}
+    \label{zzb}
+    % \begin{tabular}{|c|c|c|c|c|c|}
+    \begin{tblr}
+    {
+        colspec    ={Q[c,m] Q[c,m] Q[c,m] Q[c,m] Q[c,m] Q[c,m]},% {X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]},
+        hline{1,Z} = {wd=.08em},
+        hline{2}   = {wd=.05em},
+        % row{1}     = {font=\bfseries},
+    }
+    
+    $\boldsymbol{A}$ & $\boldsymbol{B}$ & $\boldsymbol{C}$ & $\boldsymbol{A+B+C}$ & $\boldsymbol{(A \wedge B) \vee(A \wedge C) \vee(B \wedge C)}$ & $\boldsymbol{A \oplus B \oplus C }$\\
+    0 & 0 & 0 & 00 & 0 & 0 \\
+    0 & 0 & 1 & 01 & 0 & 1 \\
+    0 & 1 & 0 & 01 & 0 & 1 \\
+    0 & 1 & 1 & 10 & 1 & 0 \\
+    1 & 0 & 0 & 01 & 0 & 1 \\
+    1 & 0 & 1 & 10 & 1 & 0 \\
+    1 & 1 & 0 & 10 & 1 & 0 \\
+    1 & 1 & 1 & 11 & 1 & 1\\
+    % \end{tabular}
+\end{tblr}
+    \end{table}
+
+%这是GG函数的，交完稿做ppt的时候才觉得要画，哭哭
+% 而且发现了惊天大bug是我把奇偶位搞反了，但是没有关系，就说是按照小端序储存的。 
+% \begin{table}[h]
+%     \centering 
+%     \caption{1-bit操作数的真值表}
+%     % \begin{tabular}{|c|c|c|c|c|c|}
+%     \begin{tblr}
+%     {
+%         colspec    ={Q[c,m] Q[c,m] Q[c,m] Q[c,m] Q[c,m] Q[c,m]Q[c,m]},% {X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]},
+%         hline{1,Z} = {wd=.08em},
+%         hline{2}   = {wd=.05em},
+%         % row{1}     = {font=\bfseries},
+%     }
+    
+%     $\boldsymbol{E}$ & $\boldsymbol{F}$ & $\boldsymbol{G}$ & $\boldsymbol{E'+F'}$ & $\boldsymbol{evens-E'+G'}$ & $\boldsymbol{P^{odd}+Q^{odd}}$ & $\boldsymbol{GG0}$\\
+
+%     0 & 0 & 0 & 00 & 01+00=01 & 0+0=0 &0\\
+%     0 & 0 & 1 & 00 & 01+01=10 & 0+1=1 &1\\
+%     0 & 1 & 0 & 01 & 01+00=01 & 0+0=0 &0 \\
+%     0 & 1 & 1 & 01 & 01+01=10 & 0+1=1 &1 \\
+%     1 & 0 & 0 & 01 & 00+00=00 & 0+0=0 &0\\
+%     1 & 0 & 1 & 01 & 00+01=01 & 0+0=0 &0\\
+%     1 & 1 & 0 & 10 & 00+00=00 & 1+0=1 &1\\
+%     1 & 1 & 1 & 10 & 00+01=01 & 1+0=1 &1\\
+%     % \end{tabular}
+% \end{tblr}
+%     \end{table}
+
+观察真值表可得，考虑进位时，$FF_0$函数的输出与$A+B+C$的原始位取值相同，$FF_1$函数的输出与$A+B+C$的进位项相等，具有多数判定函数的作用。因此可以借助spread进行位扩展，通过比特扩展操作将每个原始比特扩展为两个比特表示，用不同数位表示两个逻辑函数的结果，实现位操作的布尔函数映射到查表操作的逻辑。
+
+$FF$函数的输入是每轮三个32位寄存器字$A,B,C$，在第一轮之后 $A$ 的 spread 形式 $A'$已经生成。$B$ 相当于上一轮次中的 $A$ ，$C$ 只需将上一轮的 $B$进行向左旋转移位9比特。因此在每轮中$B$,$C$的 spread 形式 $B'$ 和 $C'$也是已知的。即每轮函数的输入的 spread 形式，已经从初始向量IV 或上一个块对 spread的使用中获取。
+
+
+定义中间变量的 spread 形式为：$$M' = A' + B' + C'$$
+  
+对于 $i = \{0,1\}$，分别计算偶数位 $M_i^{even}$ 和奇数位 $M_i^{odd}$。$M'$ 的约束为：
+  \[
+  M' = \text{spread}(M_0^{even}) + 2 \cdot \text{spread}(M_0^{odd}) + 2^{32} \cdot \text{spread}(M_1^{even}) + 2^{33} \cdot \text{spread}(M_1^{odd})
+  \]
+
+$FF_0$ 函数的输出为$$M_i^{even}, i = 0..1$$
+
+$FF_1$ 函数的输出为$$M_i^{odd}, i = 0..1$$
+ 
+
+\subsection{$FF$门设计}
+\vspace{0.2cm}
+
+$FF_0$和$FF_1$函数可以通过 4 次查找完成：$2\ spread \times 2\ chunks$，中间值$M$拆分为高位和低位，各使用两个独立的查表操作分别处理偶数位与奇数位的 spread 值。
+
+定义固定列$s$作为电路选择器选择是否启用该行约束；定义 Advice 列的布局为：$a_0$为查表的标签列，用于定义查表范围；$a_1$为查表原始数据列，$a_2$为位扩展后的数据列，$a_3-a_5$列用于承载中间计算值。下表是$FF$函数的门电路设计
+
+\begin{table}[htbp]
+    \centering
+    \caption{$FF$函数门电路设计}
+    % \begin{tblr}{
+    %     % |c|c|c|c|c|c|c|
+    %     |Q[c,m] |Q[c,m] |Q[c,m] |Q[c,m] |Q[c,m] |Q[c,m] |Q[c,m]|
+    %     }
+    % \begin{tblr}{
+    %     % |c|c|c|c|c|c|c|
+    %     |Q[c,m] |Q[c,m] |X[c,m] |X[c,m] |X[c,m] |X[c,m] |X[c,m]|
+    %     }
+    % \hline
+    \begin{tblr}{
+        colspec    ={Q[c,m] Q[c,m] X[c,m] X[c,m] X[c,m] X[c,m] X[c,m]},% {X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]},
+        hline{1,Z} = {wd=.08em},
+        hline{2}   = {wd=.05em},
+        % row{1}     = {font=\bfseries},
+    }
+    $s$ & $a_0$ & $a_1$ & $a_2$ & $a_3$ & $a_4$ & $a_5$ \\
+
+    0 & $16$ & $M_0^{\text{even}}$ & $\text{spread}(M_0^{\text{even}})$ &  & $\text{spread}(A^{\text{lo}})$ & $\text{spread}(A^{\text{hi}})$ \\
+
+    1 & $16$ & $M_0^{\text{odd}}$ & $\text{spread}(M_0^{\text{odd}})$ & $\text{spread}(M_1^{\text{odd}})$ & $\text{spread}(B^{\text{lo}})$ & $\text{spread}(B^{\text{hi}})$ \\
+
+    0 & $16$ & $M_1^{\text{even}}$ & $\text{spread}(M_1^{\text{even}})$ &  & $\text{spread}(C^{\text{lo}})$ & $\text{spread}(C^{\text{hi}})$ \\
+
+    0 & $16$ & $M_1^{\text{odd}}$ & $\text{spread}(M_1^{\text{odd}})$ &  &  &  \\
+
+    \end{tblr}
+
+    \end{table}
+
+
+以上门电路配置可以用于约束：
+\begin{itemize}
+    \item $s$选择器开启时，算数电路约束：$LHS - RHS = 0 $
+
+        \( {LHS} = \text{spread}(M_{0}^{\text{even}}) + 2 \cdot \text{spread}(M_{0}^{\text{odd}}) + 2^{32} \cdot \text{spread}(M_{1}^{\text{even}}) + 2^{33} \cdot \text{spread}(M_{1}^{\text{odd}}) \)
+         \( {RHS} = A' + B' + C' \)
+
+    \item 查表约束：在 \( (a_0, a_1, a_2) \) 中查找 spread
+    \item 置换检查：\( (a_2, a_3) \) 之间的置换
+\end{itemize}
+
+
+
+
+  \subsection{$GG$函数设计}
+  \vspace{0.2cm}
+
+  $GG_0$函数与$FF_0$函数相同，输入变量的形式类似，构造方法参考\ref{fffunc}，本小节不再介绍。
+
+类似的，$E', F', G'$ 可来源于固定初始向量或前一个块的输出，可以通过约束spread奇位分块实现 $(E \land F) \vee (\neg E \land G)$ 的逻辑。
+
+定义中间变量$P,Q$的 spread 形式为：
+$$\begin{aligned}
+&P' = E' + F' \\
+&Q' = (\text{evens} - E') + G'
+\end{aligned}$$
+其中， $\text{evens} = \text{spread}(2^{32} - 1)$， $\text{evens} - E'$ 用于计算 $\neg E$ 的 spread。
+
+将32位数据分解为奇偶位，计算 $P_i^{even}, P_i^{odd}, Q_i^{even}, Q_i^{odd}$ ，约束 $P'$ 和 $Q'$ 的正确性为：
+  \[
+  P' = \text{spread}(P_0^{even}) + 2 \cdot \text{spread}(P_0^{odd}) + 2^{32} \cdot \text{spread}(P_1^{even}) + 2^{33} \cdot \text{spread}(P_1^{odd}),
+\]
+\[
+Q' = \text{spread}(Q_0^{even}) + 2 \cdot \text{spread}(Q_0^{odd}) + 2^{32} \cdot \text{spread}(Q_1^{even}) + 2^{33} \cdot \text{spread}(Q_1^{odd}),
+\]
+  
+  
+$GG_1$ 函数的输出为：
+$$P^{odd} + Q^{odd}=(P_0^{odd} + Q_0^{odd})+{2^{16}}(P_1^{odd} + Q_1^{odd})$$
+
+\subsection{$GG$门设计}
+\vspace{0.2cm}
+$GG_1$ 可以通过 8 次查找完成：${4\ spread} \times 2\ {chunks}$，其中，中间值$P,Q$拆分为高位和低位，各使用两个独立的查表操作分别处理偶数位与奇数位的 spread 值。
+
+定义固定列$s$作为电路选择器选择是否启用该行约束；定义 Advice 列的布局为：$a_0$为查表的标签列，用于定义查表范围；$a_1$为查表原始数据列，$a_2$为位扩展后的数据列，$a_3-a_5$列用于承载中间计算值。下表\ref{gg}和\ref{45}是$GG$函数的门电路设计
+
+\begin{table}[h]
+    \centering
+    \caption{$E \wedge F$门电路}
+    \label{gg}
+    \begin{tblr}{
+            colspec    ={X[c,m] X[c,m] X[c,m] X[c,m] X[c,m] X[c,m] X[c,m]},% {X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]},
+            hline{1,Z} = {wd=.08em},
+            hline{2}   = {wd=.05em},
+            % row{1}     = {font=\bfseries},
+        }
+     $s$ & $a_0$ & $a_1$ & $a_2$ & $a_3$ & $a_4$ \\
+     0 &16& $P_0^{\text {even }}$ & $\operatorname{spread}\left(P_0^{\text {even }}\right)$ & $\operatorname{spread}\left(E^{\text {lo }}\right)$ & $\operatorname{spread}\left(E^{\text {hi }}\right)$ \\
+     1 &16& $P_0^{\text {odd }}$ & $\operatorname{spread}\left(P_0^{\text {odd }}\right)$ & $\operatorname{spread}\left(P_1^{\text {odd }}\right)$ & \\
+     0 &16& $P_1^{\text {even }}$ & $\operatorname{spread}\left(P_1^{\text {even }}\right)$ & $\operatorname{spread}\left(F^{\text {lo }}\right)$ & $\operatorname{spread}\left(F^{\text {hi }}\right)$ \\
+     0 &16& $P_1^{\text {odd }}$ & $\operatorname{spread}\left(P_1^{\text {odd }}\right)$ & & \\
+    
+    \end{tblr}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{$\neg E \wedge G$门电路}
+\label{45}
+\begin{tblr}{
+        colspec    ={Q[c,m] Q[c,m] X[c,m] X[c,m] X[c,m] X[c,m] X[c,m]},% {X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]X[c,m]},
+        hline{1,Z} = {wd=.08em},
+        hline{2}   = {wd=.05em},
+        % row{1}     = {font=\bfseries},
+    }
+ $s$ & $a_0$ & $a_1$ & $a_2$ & $a_3$ & $a_4$ &$a_5$\\
+ 0 &16& $Q_0^{\text {even }}$ & $\operatorname{spread}\left(Q_0^{\text {even }}\right)$ & $\operatorname{spread}\left(E_{\text {neg }}^{\mathrm{lo}}\right)$ & spread( $E_{\text {neg }}^{\mathrm{hi}}$ ) & spread($\left.E^{\text {lo }}\right)$) \\
+ 1 &16& $Q_0^{\text {odd }}$ & $\operatorname{spread}\left(Q_0^{\text {odd }}\right)$ & $\operatorname{spread}\left(Q_1^{\text {odd }}\right)$ & & $\operatorname{spread}\left(E^{\text {hi }}\right)$ \\
+ 0 &16& $Q_1^{\text {even }}$ & $\operatorname{spread}\left(Q_1^{\text {even }}\right)$ & $\operatorname{spread}\left(G^{\text {lo }}\right)$ & $\operatorname{spread}\left(G^{\text {hi }}\right)$ & \\
+ 0 &16& $Q_1^{\text {odd }}$ & $\operatorname{spread}\left(Q_1^{\text {odd }}\right)$ & & & \\
+
+\end{tblr}
+\end{table}
+
+通过设置每列的advice值，可以检查以下约束：
+\begin{itemize}
+    \item 选择器启用时，算术电路约束：$LHS - RHS = 0$
+    $$\begin{array}{ll}
+
+        L H S&=a_{3} \omega^{-1}+a_{3} \omega+2^{32}\left(a_{4} \omega^{-1}+a_{4} \omega\right) \\
+        &=  \operatorname{spread}\left(E^{\text {lo }}\right)+ \operatorname{spread}\left(F^{\text {lo }}\right)
+        +2^{32}\left(\operatorname{spread}\left(E^{\text {hi }}\right)+ \operatorname{spread}\left(F^{\text {hi }}\right) \right)\\
+        R H S&=a_{2} \omega^{-1}+2 * a_{2}+2^{32}\left(a_{2} \omega+2 * a_{3}\right)\\
+        & = \operatorname{spread}\left(P_0^{\text {even }}\right)+2\operatorname{spread}\left(P_0^{\text {odd }}\right)+2^{32}\left(  
+            \operatorname{spread}\left(P_1^{\text {even }}\right)+2\operatorname{spread}\left(P_1^{\text {odd }}\right)\right)
+    \end{array}$$
+    其中，$\omega$为电路多项式的单位根，用于表示电路中循环结构的相位偏移。
+    \item 查表约束：在 \( (a_0, a_1, a_2) \) 中查找 spread
+    \item 置换检查：\( (a_2, a_3) \) 之间的置换 
+\end{itemize}
+
+
+\section{$P$函数的优化}
+\subsection{$P_0$函数设计}
+\vspace{0.2cm}
+
+
+$P_0(X)$ 可以通过 6 次查找完成。
+
+首先将$ X $分成长度为 $(15,8,9)$ 的片$ (a,b,c) $，以小数端为例,如下图\ref{p0}所示。其中，$ X \oplus(X \lll 9) \oplus(X \lll 17) $等价于$X \oplus(X \lll 9) \oplus(X \ggg 15) $。
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=1\textwidth]{fig/p0nn.png}
+    \caption{$P_0$函数分片}
+    \label{p0}
+\end{figure}
+
+在 Plonk 电路中,获得这些子片的 spread 形式可以在两行内完成。其中8位和15位的片可以使用 spread 的查找获得；9位的片先被进一步分为3个3位的子片，小的子片可以通过多项式约束来限制它们的取值范围，其 spread 形式可以由插值构成。
+
+然后，使用 4 个额外的 spread 查找得到结果$R'$，通过系数矩阵实现位移异或的算术化。二进制偶数位是a,b,c子片的一个线性组合。
+\[
+\begin{array}{r@{\;\;}c@{\;\;}c@{\;\;}c@{\;\;}c@{\;\;}c@{\;\;}c}
+& (c & ||& b & ||& \ a )& \oplus \\
+& (b & ||& a & ||& \ c )& \oplus \\
+& (a & ||& c & ||& \ b )& \\
+&&&\Downarrow&&&  \\
+
+R' = & 4^{23}c & +& 4^{15}b & +& a &+ \\
+& 4^{24}b & + & 4^{9}a & +& c & +\\
+& 4^{17}a & + & 4^{8}c & +& b &\\
+\end{array}
+\]
+
+
+计算出压缩后的偶数位 \( R_{i}^{\text{even}} \) 和压缩后的奇数位 \( R_{i}^{\text{odd}} \)，并约束
+\[R' = \operatorname{spread}(R_{0}^{\text{even}}) + 2 \cdot \operatorname{spread}(R_{0}^{\text{odd}}) + 2^{32} \cdot \operatorname{spread}(R_{1}^{\text{even}}) + 2^{33} \cdot \operatorname{spread}(R_{1}^{\text{odd}})\]
+
+$P_0$函数的输出是\(\{R_{i}^{\text{even}}\}_{i=0..1}\) 。
+
+\subsection{$P_1$ 函数设计}
+\vspace{0.2cm}
+
+首先将 X 分成长度为 $(9,8,15)$ 的片 $(a,b,c)$ ，以小数端为例，如下图\ref{p1}。
+
+$ X \oplus(X \lll 15) \oplus(X \lll 23) $等价于$X \oplus(X \lll 15) \oplus(X \ggg 9) $
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=1\textwidth]{fig/p1nn.png}
+    \caption{$P_1$函数分片}
+    \label{p1}
+\end{figure}
+
+类似的，使用 4 个额外的 spread 查找得到结果$R'$，通过系数矩阵实现位移异或的算术化。二进制偶数位是a,b,c子片的一个线性组合。
+
+\[
+\begin{array}{r@{\;\;}c@{\;\;}c@{\;\;}c@{\;\;}c@{\;\;}c@{\;\;}c}
+& (c & ||& b & ||& \ a )& \oplus \\
+& (b & ||& a & ||& \ c )& \oplus \\
+& (a & ||& c & ||& \ b )& \\
+&&&\Downarrow&&&  \\
+
+R' = & 4^{17}c & +& 4^{9}b & +& a &+ \\
+& 4^{24}b & + & 4^{15}a & +& c & +\\
+& 4^{23}a & + & 4^{8}c & +& b &\\
+\end{array}
+\]
+
+
+计算出压缩后的偶数位 \( R_{i}^{\text{even}} \) 和压缩后的奇数位 \( R_{i}^{\text{odd}} \)，并约束
+\[R' = \operatorname{spread}(R_{0}^{\text{even}}) + 2 \cdot \operatorname{spread}(R_{0}^{\text{odd}}) + 2^{32} \cdot \operatorname{spread}(R_{1}^{\text{even}}) + 2^{33} \cdot \operatorname{spread}(R_{1}^{\text{odd}})\]
+
+$P_1$函数的输出是\(\{R_{i}^{\text{even}}\}_{i=0..1}\) 。
+
+
+% \section{模 $2^{32}$ 加法的优化}
+% \vspace{0.2cm}
+
+% 32位加法在SM3算法中定义为为$a + b = c$，$a, b, c$ 均为 32位无符号整数，且加法结果若超过 $2^{32}$ 则取模。在有限域中，可以通过直接做加法，然后掩码取出低32位进行运算。为了在算术电路中高效实现该运算，可以将 32比特变量分解为两个 16-bit 的 chunks（高 16 位和低 16 位）：
+% \[
+% \begin{aligned}
+% a &= (a_H \cdot 2^{16} + a_L), \quad a_H, a_L \in \mathbb{Z}_{2^{16}} \\
+% b &= (b_H \cdot 2^{16} + b_L), \quad b_H, b_L \in \mathbb{Z}_{2^{16}} \\
+% c &= (c_H \cdot 2^{16} + c_L), \quad c_H, c_L \in \mathbb{Z}_{2^{16}}
+% \end{aligned}
+% \]
+% 其中，$a_L, b_L, c_L$ 是低 16 位，$a_H, b_H, c_H$ 是高 16 位.
+
+% 将加法运算表示为：
+% \[
+% \mathsf{carry} \cdot 2^{32} + c_H \cdot 2^{16} + c_L = (a_H + b_H) \cdot 2^{16} + a_L + b_L
+% \]
+% 其中，$c_L$表示低 16 位相加结果，$c_H$表示高 16 位相加，$\mathsf{carry}$ 是进位标志，表示低 16 位相加是否溢出
+%     \[
+%     \mathsf{carry} = \left\{
+%         \begin{array}{ll}
+%     1 &  , a_L + b_L \geq 2^{16} \\
+%     0 &  \text{otherwise}
+%     \end{array}\right. 
+%     \]
+
+
+
+% 为了保证计算正确性，电路需要以下约束设计：
+% \begin{itemize}
+    
+
+% \item \textbf{范围检查:}确保 $a_L, a_H, b_L, b_H, c_L, c_H$ 均$< 2^{16}$,为 16-bit数。通过查表或小范围约束实现。
+
+% \item \textbf{进位约束:}
+% $\mathsf{carry}$必须被约束为操作数数量所允许的进位值的一个精确范围。 在两个操作数相加时严格限制为 0 或 1，通过布尔约束实现:$$\mathsf{carry} \cdot (1 - \mathsf{carry}) = 0$$
+
+% \item \textbf{加法等式约束:}确保加法关系成立
+% \[
+% c_H \cdot 2^{16} + c_L = (a_H + b_H ) \cdot 2^{16} + (a_L + b_L) - \mathsf{carry} \cdot 2^{32}
+% \]
+
+% \end{itemize}
+
+
+\section{本章小结}
+本章围绕SM3哈希函数中复杂逻辑运算的电路优化问题进行了深入研究，提出并实现了一种基于查表的优化方法，旨在减少约束规模，提高电路执行效率。
+
+首先，本章系统分析了SM3算法中出现的异或、与、或等复杂逻辑运算，指出在传统基于算术门建模的电路设计中，这些逻辑操作会引入大量约束，导致电路开销显著增加。针对这一问题，提出采用查表机制以降低约束成本，并引入了位扩展编码（bit spreading）技术，以适配查表结构，确保操作正确性与高效性。
+
+随后，本章详细介绍了位扩展编码方法，通过在原数据中插入0位实现稀疏编码，并进一步将稀疏编码数据按奇偶位划分，以便高效进行范围检查和后续查表操作。在此基础上，分别对SM3中的$FF$和$GG$函数在不同阶段（$0 \leq j \leq 15$与$16 \leq j \leq 63$）的逻辑结构进行了专门优化，设计了适配稀疏编码与查表的电路约束方案。具体而言，对于简单的三输入异或操作，通过直接查表实现；对于复杂的多输入逻辑组合，则采用分组查表与算术辅助约束相结合的方法，有效减少电路深度与宽度。
+
+最后，通过对优化方案的分析可见，本章所提出的查表优化方法能够显著减少传统算术门的使用数量，压缩电路规模，为基于SM3的高效零知识证明系统提供了重要的理论与工程支持。
+
+
+
+% \section{一些博客的文字}
+
+% 平衡指令的可复用性与芯片内部优化的空间。具体来说，如果我们将SHA-256的压缩函数拆分为更细粒度的组成部分（如 Ch、Maj 等逻辑函数），并为每一轮计算提供单独的电路模块gadget，那么这种方式虽然模块化，但会限制芯片在不同计算阶段之间使用相对引用进行优化的能力。
+
+% 相反，采用一个单一指令实现完整的多轮压缩计算（compression rounds），则类似于Intel SHA扩展指令集的设计理念——它通过一条指令即可执行多轮压缩计算，从而在硬件层面实现更高效率的优化。
+
+
+% SHA-256 的压缩函数（compression function）一次处理 512-bit的输入块。在 Halo2 的 Plonk 证明电路中，为了高效处理数据，SHA-256 gadget 会按 32-bit 的粒度（chunks）消费输入，而不是一次性处理整个 512-bit 块。每处理完 16个32-bit字（即一个完整512-bit块），SHA-256 会执行 64轮（rounds）压缩计算，更新 a, b, ..., h 这 8 个状态变量。
+
+% SHA-256 算法在计算过程中维护一个 8个32-bit变量（共256位）组成的内部状态（通常记为 a, b, c, d, e, f, g, h）.按 32-bit 处理则更适配 R1CS算术电路的运算方式。允许 Halo2的Chip芯片实现跨轮次的计算依赖
+
+
+% 定义 spread 为一个16位的输入-输出映射表。我们不需要另外定义映射表来进行范围约束，可以通过复用 spread 实现该功能。
+
+% 约束要求每个 chunk 都是在正确范围内的，操作数和结果的 chunk 可以通过spread 约束，具体方法是在表格的某个子集中的 "dense" 列中，电路通过查找表验证其Spread形式是否存在于预计算的子集中，查找其 chunk 是否存在。我们通过这种方式还能获得输出结果的 "spread" 形式。
+
+% 减少约束数量：
+% 将位级操作的O(n)约束降为O(n/k)次查表（k为chunk大小）。利用查表替代显式位约束。
+% 统一化验证：
+% 所有Spread模式通过同一查找表验证，简化电路设计。
+% 支持并行处理：
+% 多个chunk的查表可并行执行，提升证明生成效率。
+% 用于验证消息扩展和轮函数中的非线性操作。
+
+% 在更新A和E过程中需要限制的$\mathsf{carry}$的范围将会变大，但可以根据构建一个多项式约束，使得其根集合与限定的取值集合相同来实现。原理参考\ref{halo2}
+% % https://trapdoor-tech.github.io/halo2-book-chinese/user/tips-and-tricks.html#small-range-constraints
+
+% ：在sha256的大sigma的操作中：后者和剩下的 2 位的片可以通过多项式约束来限制它们的取值范围，每行两个片。这些小的片的 spread 形式可以由插值构成。
+
+% 注意到将 chunk 划分为片可以和 ${A}_{new}$
+% 的规约一起做，即后者不需要额外的查找了。在最后一轮，我们将${A}_{new}$在前馈加法（需要最多处理7次进位）做完后进行规约。
+
+% Chip 由 Region 组成，而这些 Region 由 Layouter 组织。电路的所有信息都存储在 Assignment 接口中。MockProver 是 Assignment 实现的一个很好的参考。
